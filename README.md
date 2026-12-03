@@ -1,0 +1,421 @@
+# why i moved from zig to rust
+
+all numbers are from this machine,x86-64,zig 0.17.1 and 0.15.2,rustc 1.91.1
+libc table is from [benchlibc](../benchlibc),median of 3 runs,ns per call
+code to reproduce is in `repro/`
+
+the numbered list of problems is in [problems.md](problems.md),sections here use the same numbers
+points with a measurement or code go first,then the ones from experience,those need their own links to commits and issues
+
+## 19. ReleaseSafe compiles an out of bounds write
+
+`repro/slice_ub/slice.zig`:
+
+```zig
+const std = @import("std");
+
+fn foo(buf: []u8, start: usize, n: usize) void {
+    const dst = buf[start..][0..n];
+    for (dst) |*elem| {
+        elem.* = 4;
+    }
+}
+
+pub fn main() void {
+    var mem: [16]u8 = @splat(0);
+    const buf: []u8 = mem[4..12];
+    const start: usize = std.math.maxInt(usize) - 2;
+    foo(buf, start, 5);
+    std.debug.print("no panic, mem = {any}\n", .{mem});
+}
+```
+
+Debug,Debug `-fllvm` and ReleaseSafe all print the same:
+
+```
+no panic, mem = { 0, 4, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+```
+
+`buf` is `mem[4..12]`,but bytes `mem[1..6]` got written,that's 3 bytes before the slice start,a write out of bounds in the "safe" mode with no panic
+looks like zig merges `buf[start..]` and `[0..n]` into one check `start + n <= buf.len`,and `maxInt - 2 + 5` wraps around to 2,so the check passes and the pointer goes to `buf.ptr - 3`
+
+same thing in rust,`repro/slice_ub/slice.rs`,`-O`:
+
+```
+thread 'main' panicked at slice.rs:2:23:
+range start index 18446744073709551613 out of range for slice of length 8
+```
+
+## 12. zig cc replaces musl functions with its own,slower and buggy
+
+since 0.15 zig drops parts of musl C code and puts its own libzigc in their place ([commit 1f896c1](https://git.medv.io/zig/commit/1f896c1bf89aa0e3d2a0dce1f4cf6ba6ce5ae9ed.html),[#30872](https://codeberg.org/ziglang/zig/issues/30872)),the goal is to replace all of musl,wasi-libc and mingw ([osnews](https://www.osnews.com/story/144329/zig-replaces-third-party-c-code-with-zigs-own-code/))
+so `zig cc -target x86_64-linux-musl` is not musl anymore
+
+| func | glibc | musl | zig-musl | zig-musl / musl | zig-musl / glibc |
+|---|---:|---:|---:|---:|---:|
+| strlen_1048576 | 22269 | 100855 | 612686 | 6.1x | 27.5x |
+| strcpy_1048576 | 52974 | 147125 | 1075738 | 7.3x | 20.3x |
+| mempcpy_4096 | 47.65 | 97.92 | 1774.08 | 18.1x | 37.2x |
+| explicit_bzero_1048576 | 33979 | 34174 | 239769 | 7.0x | 7.1x |
+| calloc_1048576 | 34258 | 5444 | 361389 | 66.4x | 10.5x |
+| hypot | 5.76 | 11.88 | 75.22 | 6.3x | 13.1x |
+| strtod | 108.60 | 333.06 | 595.56 | 1.8x | 5.5x |
+| strlen_rand | 7.26 | 21.77 | 93.33 | 4.3x | 12.9x |
+| strcpy_rand | 11.39 | 31.61 | 157.57 | 5.0x | 13.8x |
+| rss_freed_mb | 0.19 | 1.70 | 116.04 | memory never goes back | |
+
+`_rand` is strings of 2-257 bytes at different addresses,closest to real code
+
+why,you can see it right in the binary,`objdump -d bench_zigmusl`:
+
+```
+<compiler_rt.strlen>:
+  mov    $0xffffffffffffffff,%rax
+  cmpb   $0x0,0x1(%rdi,%rax,1)
+  lea    0x1(%rax),%rax
+  jne    <compiler_rt.strlen+0x10>
+```
+
+```
+<c.string.mempcpy>:
+  movzbl (%rsi,%rcx,1),%edi
+  mov    %dil,(%rax,%rcx,1)
+  add    $0x1,%rcx
+  cmp    %rdx,%rcx
+  jb     <c.string.mempcpy+0x10>
+```
+
+strlen,memcmp,bcmp,memrchr,mempcpy are a loop over one byte at a time
+funny part,in `lib/c/string.zig` mempcpy is just `@memcpy`,but inside libc it turns into a byte loop,so memcpy_4096 is 96 ns and mempcpy_4096 is 1774 ns on the same bytes
+explicit_bzero is `std.crypto.secureZero`,writes one byte at a time
+
+bugs,found with a diff test `repro/libc_diff/t.c`,same C built with glibc,musl and zig cc:
+
+- `tolower(EOF)` and `toupper(EOF)` return 255 instead of -1,the standard says EOF must come back as is,the loop `while ((c = tolower(getchar())) != EOF)` never ends on zig-musl
+  the cause is in `lib/c/ctype.zig`: `std.ascii.toLower(@truncate(@as(c_uint, @bitCast(c))))`,the same @truncate from point 14
+- `strtol` puts endptr in the wrong place on overflow:
+
+```
+glibc,musl: L 99999999999999999999999 b0 -> 9223372036854775807 end=23 errno=34
+zig-musl:   L 99999999999999999999999 b0 -> 9223372036854775807 end=19 errno=34
+```
+
+  endptr must point past all the digits,zig stops at the 19th,a parser that keeps reading from endptr gets "9999" as the next token,same in base 16 and in strtoul
+- `hypot` on 200k random doubles: error up to 1.68 ulp,glibc and musl up to 0.8 ulp,2.2x more wrongly rounded results (1263 vs 565),and 6x slower than musl on top of that
+- `realloc(NULL, 0)` returns NULL,glibc and musl return a pointer,the standard allows both,but the behavior silently changed
+
+to be fair: the worst case is 66x (calloc 1 MB vs musl) and 37x (mempcpy 4 KB vs glibc),not tens of thousands
+and there are places where zig-musl is faster than musl: atoi,rand,strverscmp,qsort,multithreaded malloc
+
+## 20. zig cc malloc never gives memory back,apps hit OOM
+
+`zig cc -target x86_64-linux-musl` doesn't use musl malloc,`lib/c/malloc.zig` wraps `std.heap.SmpAllocator` (`BrkAllocator` if single threaded)
+`SmpAllocator.free` for small blocks just pushes the block onto a free list of its size class:
+
+```zig
+    const class = sizeClassIndex(memory.len, alignment);
+    if (class >= size_class_count) {
+        @branchHint(.unlikely);
+        return PageAllocator.unmap(@alignCast(memory));
+    }
+    ...
+    node.* = t.frees[class];
+    t.frees[class] = @intFromPtr(node);
+```
+
+so memory freed in one size class never goes back to the os and can't be reused by another size class,`rss_freed_mb` in the libc table is 116 MB for zig-musl vs 1.7 MB for musl
+
+`repro/malloc_oom/phases.c`: 8 phases,each allocates 512 MB in blocks of one size (16,32,...,2048),touches them,frees all,run under `ulimit -v 1572864` (1.5 GB),live memory never goes above 512 MB:
+
+```
+== glibc,limit 1.5 GB
+block   16: allocated and freed 512 MB,rss after free 1026 MB
+block   32: allocated and freed 512 MB,rss after free 1026 MB
+...
+block 2048: allocated and freed 512 MB,rss after free 1026 MB
+done
+== musl,limit 1.5 GB
+block   16: allocated and freed 512 MB,rss after free 44 MB
+...
+block 2048: allocated and freed 512 MB,rss after free 44 MB
+done
+== zigmusl,limit 1.5 GB
+block   16: allocated and freed 512 MB,rss after free 1024 MB
+block 32: malloc returned NULL after 191 MB,rss -1 MB
+```
+
+(`rss -1` is because even `fopen` of /proc failed,no memory left)
+the same C code that works with glibc and musl dies on the second phase when built with zig cc
+any long running C program whose allocation sizes change over time (caches,parsers,servers) grows until OOM
+
+## 21. thread spawn is 5-9x slower
+
+`std.Thread.spawn` + `join` in a loop,20k threads,`repro/thread_spawn/`,ReleaseFast,baseline x86-64:
+
+| build | ns per spawn+join |
+|---|---:|
+| C pthread (glibc) | 15 700 |
+| rust `std::thread::spawn` | 22 200 |
+| zig default | 101 600 - 135 900 |
+| zig,stack 2 MB | 100 800 - 102 300 |
+| zig,`signal_stack_size = null` | 21 000 - 21 800 |
+| zig,`signal_stack_size = null`,stack 2 MB | 20 700 - 21 700 |
+
+the reason is the alternate signal stack,`std.options.signal_stack_size` is `1 << 18` by default and it lives in TLS,`lib/std/Thread.zig`:
+
+```zig
+    const global = struct {
+        threadlocal var signal_stack: [size]u8 = undefined;
+    };
+```
+
+so every thread's TLS block has 256 KB in it,and `std.os.linux.tls.prepareArea` clears the whole TLS area on every spawn:
+
+```zig
+    // Clear the area we're going to use, just to be safe.
+    @memset(area, 0);
+```
+
+that's memset of 256 KB on a fresh `mmap`,which is already zero,64 page faults per thread for nothing
+glibc and rust don't keep the signal stack in TLS,glibc caches and reuses thread stacks,zig does a new `mmap` + `mprotect` for every thread
+with `signal_stack_size = null` zig is on the rust level,so the whole 5x is this one TLS array
+
+also the default thread stack is `default_stack_size = 16 * 1024 * 1024`,16 MB per thread,glibc default is 8 MB (`ulimit -s`),rust is 2 MB
+it doesn't change the speed here because pages are mapped lazily,but it's 16 MB of address space per thread
+
+## 9. zig cc overrides symbols
+
+this follows straight from point 12,`nm bench_zigmusl` shows `compiler_rt.strlen`,`compiler_rt.memcmp`,`c.string.mempcpy`,`c.malloc.calloc`,`c.math.hypot`,`c.ctype.tolower`,so this is zig code,not musl
+you build a C project with zig cc and get a different libc with different bugs,there is no flag to turn it off,so cross builds go through nix and real musl now
+
+## 1. every version breaks the api
+
+`repro/api_break/`: 12 short snippets for the most basic things,all build on 0.15.2,on 0.17.1 10 of 12 break:
+
+```
+s_args.zig      'process' has no member named 'args'
+s_env.zig       'posix' has no member named 'getenv'
+s_file.zig      'fs' has no member named 'cwd'
+s_gpa.zig       'heap' has no member named 'GeneralPurposeAllocator'
+s_mutex.zig     'Thread' has no member named 'Mutex'
+s_net.zig       'std' has no member named 'net'
+s_sleep.zig     'Thread' has no member named 'sleep'
+s_stdout.zig    'fs' has no member named 'File'
+s_timer.zig     'time' has no member named 'Timer'
+s_time.zig      'time' has no member named 'nanoTimestamp'
+```
+
+that's stdout,files,args,env,time,mutex,allocator,network,so any program bigger than hello world
+and the other way: `zig_bench.zig` from benchlibc is written for 0.17.1 and fails on 0.15.2 already at `main`: `'process' has no member named 'Init'`
+every dependency has to move to the same zig version at the same time or the project doesn't build,in rust editions and crates from different years build together
+
+## 11. binary size regressions
+
+`repro/size/hello.zig`,one `std.debug.print`,`-fstrip -target x86_64-linux`:
+
+| mode | 0.15.2 | 0.17.1 | growth |
+|---|---:|---:|---:|
+| ReleaseFast | 14 696 | 220 984 | 15.0x |
+| ReleaseSmall | 9 968 | 134 896 | 13.5x |
+| ReleaseSafe | 27 608 | 299 096 | 10.8x |
+
+hello world grew 10-15x in two minor versions,ReleaseSmall too
+
+## 17. noalias
+
+in rust `&mut T` is always unique,the compiler gives llvm `noalias` by itself,in zig you write `noalias` by hand on every param,and pointers and slices may overlap by default
+`repro/noalias/`,same code,`-O ReleaseFast` and `-C opt-level=3`:
+
+```zig
+export fn twice(a: *u32, b: *const u32) void {
+    a.* += b.*;
+    a.* += b.*;
+}
+```
+
+zig:
+```
+mov  eax, dword ptr [rsi]
+add  eax, dword ptr [rdi]
+mov  dword ptr [rdi], eax
+add  eax, dword ptr [rsi]
+mov  dword ptr [rdi], eax
+```
+
+rust:
+```
+movl  (%rsi), %eax
+addl  %eax, %eax
+addl  %eax, (%rdi)
+```
+
+zig reads `b` twice and writes `a` twice,because `a` may be `b`
+the loop `a[i] += b[0]` rust vectorizes into `paddd` 4 elements at a time,zig unrolls into 8 scalar `add` and no simd
+
+## 15. ReleaseSafe is slower than rust release
+
+`repro/safe_bench/`: the same algorithms written by hand in zig (`bench.zig`) and rust (`src/main.rs`),index loops,no std helpers,so the only difference is the language and its checks
+zig with `-mcpu=baseline -lc` and `std.heap.c_allocator`,rust in `--release`,so both use the same glibc malloc and the same baseline x86-64,inputs are hidden from the optimizer in both (`black_box` in rust,empty `asm volatile` in zig),median of 3 runs,ns per call
+
+| func | zig ReleaseFast | zig ReleaseSafe | zig safe/fast | rust release | rust + overflow-checks | zig safe / rust release |
+|---|---:|---:|---:|---:|---:|---:|
+| find_byte_4096 | 2520.85 | 2547.68 | 1.01x | 2543.01 | 2508.75 | 1.00x |
+| histogram_4096 | 1859.85 | 2711.49 | 1.46x | 2781.98 | 2870.05 | 0.97x |
+| heapsort_4096 | 272856.14 | 328716.62 | 1.20x | 321682.26 | 325227.31 | 1.02x |
+| matmul_64 | 230701.02 | 389749.26 | 1.69x | 315777.95 | 390431.08 | 1.23x |
+| sieve_65536 | 189643.99 | 189191.22 | 1.00x | 188610.31 | 196874.16 | 1.00x |
+| alloc_16384 | 38.59 | 250.38 | 6.49x | 27.22 | 26.77 | 9.20x |
+| alloc_1048576 | 35.98 | 37967.69 | 1055.24x | 28.20 | 27.78 | 1346.37x |
+
+what this shows:
+
+- zig ReleaseSafe is never faster than rust release,on matmul it's 1.23x slower,on allocations 9x and 1346x slower
+- zig ReleaseSafe checks both bounds and integer overflow,rust release checks only bounds and wraps on overflow,that's why zig safe matmul (389 750) is the same as rust with `overflow-checks = true` (390 431),and rust release is 1.23x faster
+- zig ReleaseFast beats rust release on histogram,heapsort,matmul because it has no bounds checks at all,so you get zig speed only by turning every check off
+- in rust you can keep bounds checks and still choose per place: iterators,`chunks_exact`,`get_unchecked` in an `unsafe` block,in zig it's one switch for the whole build or `@setRuntimeSafety(false)` per scope
+
+allocations are the worst part: `std.mem.Allocator.alloc` does `@memset(byte_ptr[0..byte_count], undefined)` and `free` does `@memset(bytes, undefined)`,in safe modes that writes `0xaa` over the whole block twice,and for big blocks glibc gives fresh mmap pages,so every page gets faulted in just to be filled with garbage,the cost grows with the size
+in the benchlibc table it's the same with `smp_allocator`: malloc_1048576 1397 ns Fast vs 352998 ns Safe
+any code that allocates buffers (network,parsing,io) pays this in ReleaseSafe,so people build ReleaseFast and lose all checks
+
+note: parse_u64,itoa and alloc_64 are left out of the table,they take 10-35 ns and the difference there is the bench loop itself
+an empty `noop` function costs 10.4 ns in the zig loop and 2.1 ns in the rust loop,`parseU64` compiles to the same instructions in both,and in ReleaseFast zig removes the allocator vtable,`allocFree` is a direct `call malloc@plt` + `call free@plt`,same glibc as rust
+minus the loop cost,malloc+free is the same in both: alloc_64 9.7 vs 11.4 ns,alloc_16384 26.8 vs 25.9 ns,alloc_1048576 24.9 vs 26.5 ns,so the 9x and 1346x in ReleaseSafe are the `0xaa` memset,not the call
+the first version of this bench passed zig the inputs as comptime tuple fields,llvm specialized `findByte` for the known length 4096 and unrolled it,which made zig look 2x faster than rust,fixed by passing runtime values
+
+## 22. every allocation goes through a vtable
+
+in zig an allocator is `std.mem.Allocator`,a pointer plus a vtable,and that's what you pass to every function and store in every struct,so `alloc` and `free` are indirect calls
+in rust the default is generic: collections take `A: Allocator`,the code is compiled for each allocator with direct calls,a vtable only appears if you write `dyn Allocator` yourself
+on my app the zig vtable path was 3-4% of the whole time
+
+`repro/alloc_vtable/`: alloc+free in a loop,both sides call the same glibc `malloc`/`free`,inputs hidden through a register in both,so an empty call costs 1.2-1.4 ns in both loops,best of 3,ns per alloc+free
+rust uses `allocator-api2` 0.2.22,the same trait as `std::alloc::Allocator`,which is still unstable on rustc 1.91.1 (`error[E0658]: use of unstable library feature allocator_api`)
+
+| | 64 bytes | 16384 bytes |
+|---|---:|---:|
+| rust,generic `A: Allocator` over malloc | 8.70 | 25.08 |
+| rust,`&dyn Allocator` over malloc | 10.45 | 27.24 |
+| rust,`Global` (`__rust_alloc`) | 11.33 | 28.30 |
+| zig ReleaseFast,`c_allocator` | 9.37 | 27.98 |
+| zig ReleaseSafe,`c_allocator` | 18.67 | 455.53 |
+| zig ReleaseFast,`smp_allocator` | 26.15 | 27.26 |
+| zig ReleaseSafe,`smp_allocator` | 42.10 | 457.52 |
+
+zig rows pass the allocator as a runtime `std.mem.Allocator`,like a real app does
+
+what it shows:
+
+- in rust you get the generic direct path without doing anything,in zig the real app always has a runtime `Allocator`,so the vtable path is the only path
+- zig ReleaseSafe vs rust generic: 18.67 vs 8.70 ns (2.1x) at 64 bytes,455.53 vs 25.08 ns (18x) at 16 KB
+- the asm shows why ReleaseSafe is so slow: `alloc` and `free` both do `@memset(..., undefined)`,and through the vtable llvm can't see that the block is freed right after,so there are two `compiler_rt.fastMemset` calls per alloc+free:
+
+```
+call   QWORD PTR [r12]
+call   compiler_rt.fastMemset
+call   compiler_rt.fastMemset
+call   QWORD PTR [r12+0x18]
+```
+
+- `smp_allocator` itself is ~2.8x slower than glibc malloc on 64 byte blocks in ReleaseFast (26.15 vs 9.37 ns)
+- to be fair on the rust side: plain `Box`/`Vec` go through `Global`/`__rust_alloc`,which is ~2.6 ns slower than calling malloc directly,still 1.6x-16x faster than zig ReleaseSafe
+
+## 18. debug builds
+
+since 0.15 debug on x86_64 linux uses zig's own backend instead of llvm by default ([0.15.1 release notes](https://ziglang.org/download/0.15.1/release-notes.html),[ziggit](https://ziggit.dev/t/self-hosted-x86-backend-is-now-default-in-debug-mode/10447?page=2))
+so you get two different compilers: one builds debug,another builds release,a codegen bug in one is not visible in the other,with `-fllvm` debug is slow again
+also people report lldb doesn't stop on breakpoints with this backend ([ziggit](https://ziggit.dev/t/codelldb-doesnt-stop-at-breakpoints-with-zig-0-15-master/11122))
+
+build time,clean local cache,global cache warm:
+
+| file | Debug self-hosted | Debug `-fllvm` | ReleaseSafe |
+|---|---:|---:|---:|
+| repro/debug_backend/ops2.zig | 0.37 s | 2.87 s | 17.2 s |
+| benchlibc/zig_bench.zig | 0.44 s | 3.30 s | 19.3 s |
+
+so the moment you need llvm in debug,builds get 7-8x slower
+
+debug info from the self-hosted backend is broken,`llvm-dwarfdump --verify` on the debug build of `slice.zig`:
+
+```
+self-hosted: error: DIE with tag DW_TAG_imported_declaration has DW_AT_abstract_origin that points to DIE with incompatible tag DW_TAG_constant
+-fllvm:      No errors.
+```
+
+on an object with the simd functions below it's 135 such errors,objdump prints `Bogus end-of-siblings marker` on it,llvm build is clean
+that's the kind of thing that breaks breakpoints and variable view in a debugger
+
+the code is also much bigger,same functions from `repro/simd/simd.zig` in Debug:
+
+| func | self-hosted | llvm |
+|---|---:|---:|
+| sad | 1229 bytes | 233 bytes |
+| maddubs | 1448 bytes | 291 bytes |
+
+TODO: add own examples of wrong code in debug from the real project and the zig version where it happened
+
+## 14. number conversions
+
+zig std itself trips on this,see tolower above: `@truncate` silently cuts -1 to 255 and breaks EOF
+in zig `@intCast` in ReleaseFast is UB with no check,`@truncate` cuts silently,and nobody writes `std.math.cast` on every step
+to be fair: in rust `as` also cuts silently,the difference is `TryFrom`/`try_into()` in the language and clippy `cast_possible_truncation`,`cast_sign_loss`,`cast_possible_wrap` that find every such place
+
+## 16. swallowed errors
+
+zig also doesn't let you just ignore an error union,`foo();` without `try` doesn't compile
+the real difference: an error in zig is only a name with no data,context is lost,and `catch {}` and `catch unreachable` are one line,in rust `#[must_use]` on Result and clippy `let_underscore_must_use`,`unwrap_used`,`expect_used` catch all these places
+
+## 5,7,8. tooling and simd
+
+rust has things zig doesn't have at all: miri (catches UB and aliasing in unsafe),loom and shuttle (try all thread orderings),verus and kani (proofs),cargo-fuzz,asan/tsan/msan through `-Zsanitizer`,clippy
+runtime simd: `is_x86_feature_detected!` plus `#[target_feature(enable = "avx2")]` on a function,one binary runs on any x86-64 and picks the path itself,in zig `@Vector` is fixed by `-mcpu` at build time,for dispatch you build several objects or go into asm
+
+zig has no intrinsics at all,only `@Vector` and hoping llvm guesses the instruction you want
+`repro/simd/`,three common simd building blocks,zig with vectors vs rust with intrinsics,`ReleaseFast` and `opt-level=3`,instructions in the function body:
+
+| func | what it is | zig baseline | zig `-mcpu=x86_64_v3` | rust |
+|---|---|---:|---:|---:|
+| lookup | 16 byte table lookup,`pshufb` | 64 | 64 | 5 |
+| maddubs | u8*i8 pairwise add,`pmaddubsw` | 24 | 6 | 4 |
+| sad | sum of abs diffs,`psadbw` | 6 | 5 | 6 |
+
+lookup is the base of simd utf-8 validation,hex/base64 decode,byte classification
+in zig you can't even write it with vectors,`repro/simd/runtime_index.zig`:
+
+```
+simd/runtime_index.zig:7:38: error: vector index not comptime known
+    inline for (0..16) |k| r[k] = t[i[k]];
+                                    ~^~~
+```
+
+`@shuffle` wants a comptime mask too,so the only way is going through an array,and then even with avx2 on you get 16 scalar loads and stores:
+
+```
+movzx  eax, byte ptr [rsi]
+and    eax, 15
+movzx  eax, byte ptr [rdi + rax]
+mov    byte ptr [rdx], al
+... x16
+```
+
+rust:
+
+```
+movdqu  (%rdi), %xmm0
+movdqu  (%rsi), %xmm1
+pand    .LCPI0_0(%rip), %xmm1
+pshufb  %xmm1, %xmm0
+movdqu  %xmm0, (%rdx)
+```
+
+maddubs in zig baseline is 24 instructions of unpack/shift/pack,rust gets `pmaddubsw` via `#[target_feature(enable = "ssse3")]` on that one function only,the rest of the binary stays baseline
+to be fair: sad came out fine,llvm recognized `@max - @min` and emitted `psadbw` itself,but you only find out by reading asm every time
+
+## 2,3,4,6,10,13. from experience
+
+no measurements here yet,to make these proof and not opinion,attach:
+- 4 and 6: concrete places where rust refused what zig let through,and commits fixing double free/use after free on connection close
+- 13: which versions and what was broken,links to issues
+- 11 for perf: same code measured on two zig versions
+- 3 and 10: which crates replaced own code
+- 2: how many lines of own code went away after the move

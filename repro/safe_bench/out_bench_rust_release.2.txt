@@ -1,0 +1,10 @@
+parse_u64 9.05
+itoa 20.25
+find_byte_4096 2506.96
+histogram_4096 2730.89
+heapsort_4096 321682.26
+matmul_64 314880.02
+sieve_65536 188610.31
+alloc_64 13.27
+alloc_16384 27.22
+alloc_1048576 28.15

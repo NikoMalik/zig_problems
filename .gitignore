@@ -1,0 +1,11 @@
+target/
+.zig-cache/
+zig-out/
+*.o
+
+repro/thread_spawn/zig_*
+repro/thread_spawn/c_glibc
+repro/thread_spawn/rust_std
+repro/malloc_oom/glibc
+repro/malloc_oom/musl
+repro/malloc_oom/zigmusl
