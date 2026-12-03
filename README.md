@@ -323,7 +323,9 @@ an empty `noop` function costs 10.4 ns in the zig loop and 2.1 ns in the rust lo
 minus the loop cost,malloc+free is the same in both: alloc_64 9.7 vs 11.4 ns,alloc_16384 26.8 vs 25.9 ns,alloc_1048576 24.9 vs 26.5 ns,so the 9x and 1346x in ReleaseSafe are the `0xaa` memset,not the call
 the first version of this bench passed zig the inputs as comptime tuple fields,llvm specialized `findByte` for the known length 4096 and unrolled it,which made zig look 2x faster than rust,fixed by passing runtime values
 
-## 22. every allocation goes through a vtable
+## 22. every allocation goes through a vtable and gets filled twice in ReleaseSafe
+
+short version: the indirect call itself is cheap (0.7 ns on malloc 64 bytes,1-2.5 ns on a bump allocator),the real cost is the two 0xaa fills in ReleaseSafe (+9 ns at 64 bytes,+427 ns at 16 KB) and in 0.17.1 the atomics inside `ArenaAllocator` (+21 ns),the vtable matters because it stops llvm from removing the fill before `free` and from inlining cheap allocators
 
 in zig an allocator is `std.mem.Allocator`,a pointer plus a vtable,and that's what you pass to every function and store in every struct,so `alloc` and `free` are indirect calls
 in rust the default is generic: collections take `A: Allocator`,the code is compiled for each allocator with direct calls,a vtable only appears if you write `dyn Allocator` yourself
@@ -357,6 +359,9 @@ call   compiler_rt.fastMemset
 call   QWORD PTR [r12+0x18]
 ```
 
+- why the memsets are there at all: zig can't check at compile time that you don't read memory you never wrote or memory you already freed,so in Debug and ReleaseSafe it fills the block with 0xaa on alloc and again on free,a read of uninitialized or freed memory then shows up as `0xaaaa...` instead of old data,it's a runtime trace instead of a compile time guarantee and every alloc+free pays for it
+- the one before `rawFree` can't be removed even when the allocator never reads it,the call goes through the vtable and llvm has to assume the callee may read those bytes,for 16 KB that's 455.53 ns in ReleaseSafe vs 27.98 ns in ReleaseFast (table above)
+- rust has nothing like that in any mode: `Vec::with_capacity` has len 0 and you can only read what you pushed,uninitialized memory is a separate type (`MaybeUninit`) readable only through `unsafe`,and use after free doesn't compile because of the borrow checker,bugs inside `unsafe` are found with miri or ASan,not by filling memory in every build
 - `smp_allocator` itself is ~2.8x slower than glibc malloc on 64 byte blocks in ReleaseFast (26.15 vs 9.37 ns)
 - to be fair on the rust side: plain `Box`/`Vec` go through `Global`/`__rust_alloc`,which is ~2.6 ns slower than calling malloc directly,still 1.6x-16x faster than zig ReleaseSafe
 
