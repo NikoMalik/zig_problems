@@ -228,6 +228,46 @@ function run_debug_allocator
     popd
 end
 
+function zig_vs_rust
+    set -l name $argv[1]
+    set -l zig_file $argv[2]
+    set -l rs_file $argv[3]
+    for o in Debug ReleaseSafe
+        $Z build-exe -O $o $zig_file -femit-bin=$OUT/{$name}_$o; or return 1
+        echo "-- zig $o:" ($OUT/{$name}_$o 2>&1 | string join ' | ')
+    end
+    if rustc --edition 2021 -O $rs_file -o $OUT/{$name}_rust 2>$OUT/{$name}_rust.err
+        echo "-- rust:" ($OUT/{$name}_rust 2>&1 | string join ' | ')
+    else
+        echo "-- rust:" (grep -E '^error' $OUT/{$name}_rust.err | string join ' | ')
+    end
+end
+
+function run_dangling
+    header "dangling pointers (repro/dangling)"
+    zig_vs_rust stack repro/dangling/stack.zig repro/dangling/stack.rs
+    zig_vs_rust list repro/dangling/list.zig repro/dangling/list.rs
+end
+
+function run_aliasing
+    header "struct literal reads the variable it's assigned to (repro/aliasing)"
+    zig_vs_rust swap repro/aliasing/swap.zig repro/aliasing/swap.rs
+end
+
+function run_lazy
+    header "functions nobody calls are not checked (repro/lazy)"
+    zig_vs_rust unused repro/lazy/unused.zig repro/lazy/unused.rs
+    echo "-- zig build-lib:" ($Z build-lib -fno-emit-bin repro/lazy/unused.zig 2>&1; and echo ok)
+end
+
+function run_race
+    header "data race on a shared struct (repro/race)"
+    zig_vs_rust race repro/race/race.zig repro/race/race.rs
+    echo "-- zig -fsanitize-address:" ($Z build-exe -fsanitize-address repro/race/race.zig 2>&1 | head -1)
+    $Z build-exe -O Debug -fsanitize-thread -lc -target x86_64-linux-gnu repro/race/race.zig -femit-bin=$OUT/race_tsan; or return 1
+    echo "-- zig tsan:" ($OUT/race_tsan 2>&1 | grep -m1 SUMMARY)
+end
+
 function run_compile_time
     header "clean build time,same code,median of 3,seconds (repro/safe_bench)"
     pushd repro/safe_bench
@@ -259,7 +299,7 @@ function run_compile_time
     popd
 end
 
-set -l all libc_diff malloc_oom api_break size noalias simd slice_ub debug_backend llvm_intrinsic safe_bench alloc_vtable thread_spawn debug_allocator compile_time
+set -l all libc_diff malloc_oom api_break size noalias simd slice_ub debug_backend llvm_intrinsic safe_bench alloc_vtable thread_spawn debug_allocator dangling aliasing lazy race compile_time
 set -l todo $argv
 test (count $todo) -eq 0; and set todo $all
 for t in $todo

@@ -24,3 +24,7 @@ the list of what pushed me from zig to rust,numbers in [README.md](README.md) us
 20. zig cc replaces malloc with its own smp allocator that never gives memory back,an app linked through zig cc grows until OOM
 21. zig threads are 5-9x slower to create because of a 256 KB signal stack kept in TLS and cleared with memset on every spawn,plus a new mmap per thread and a 16 MB default stack
 22. every zig allocation goes through the std.mem.Allocator vtable,two indirect calls per alloc+free that block inlining,3-4% of the whole time in my app
+23. nothing stops dangling pointers: a slice to a local array returned from a function or a pointer into an ArrayList kept across append compile fine and pass silently even in ReleaseSafe,rust rejects both at compile time
+24. `x = .{ .a = x.b, .b = x.a }` gives wrong values in every build mode,the literal writes straight into `x` while it's still being read,open since 2022 as a "design flaw"
+25. functions nobody calls are not type checked at all,a type error in library code stays hidden until someone calls it,`zig test` and `build-lib` pass too
+26. no AddressSanitizer for zig code and no Send/Sync,a data race on a shared struct compiles in every mode,only TSan catches it at runtime,rust rejects it at compile time

@@ -30,7 +30,7 @@ nix --extra-experimental-features 'nix-command flakes' develop -c ./run.fish
 
 needs only nix and x86_64 linux,fish,zig,rust and the rest come from the flake,`nix develop -i` with a clean environment works too
 
-sections: `libc_diff malloc_oom api_break size noalias simd slice_ub debug_backend llvm_intrinsic safe_bench alloc_vtable thread_spawn debug_allocator compile_time`
+sections: `libc_diff malloc_oom api_break size noalias simd slice_ub debug_backend llvm_intrinsic safe_bench alloc_vtable thread_spawn debug_allocator dangling aliasing lazy race compile_time`
 zig builds that link libc use `-target x86_64-linux-gnu`,so zig takes its own bundled glibc and doesn't depend on the host glibc
 timings depend on the cpu,ratios should stay close,the libc speed table needs [benchlibc](https://github.com/NikoMalik/benchlibc)
 
@@ -549,6 +549,114 @@ movdqu  %xmm0, (%rdx)
 
 maddubs in zig baseline is 24 instructions of unpack/shift/pack,rust gets `pmaddubsw` via `#[target_feature(enable = "ssse3")]` on that one function only,the rest of the binary stays baseline
 to be fair: sad came out fine,llvm recognized `@max - @min` and emitted `psadbw` itself,but you only find out by reading asm every time
+
+## 23. dangling pointers compile and run silently
+
+`repro/dangling/stack.zig`,returns a slice to a local buffer:
+
+```zig
+fn name(id: u8) []const u8 {
+    var buf: [16]u8 = undefined;
+    return std.fmt.bufPrint(&buf, "conn-{d}", .{id}) catch unreachable;
+}
+```
+
+```
+Debug:       name = ������
+ReleaseSafe: name = conn-7
+```
+
+no compile error,no panic,in ReleaseSafe it even prints the right thing by luck,the same in rust:
+
+```
+error[E0515]: cannot return reference to local variable `s`
+```
+
+`repro/dangling/list.zig`,a pointer into an ArrayList kept across append,the classic connection list bug:
+
+```zig
+const first = &conns.items[0];
+for (0..1000) |i| try conns.append(gpa, .{ .fd = @intCast(i + 4), .open = true });
+first.open = false;
+```
+
+```
+Debug:       conns[0].open = true
+ReleaseSafe: conns[0].open = true
+```
+
+the write went into the old freed buffer and got lost,rust:
+
+```
+error[E0499]: cannot borrow `conns` as mutable more than once at a time
+```
+
+zig only catches the most direct form (`return &local`),[#25286](https://github.com/ziglang/zig/pull/25286) tried to add basic escape detection and was closed,[#25313](https://github.com/ziglang/zig/issues/25313) proposes to make such returns `undefined` instead of an error
+
+## 24. assigning a struct literal that reads the same variable gives wrong values
+
+`repro/aliasing/swap.zig`,same result in Debug,ReleaseSafe and ReleaseFast:
+
+```zig
+p = .{ .a = p.b, .b = p.a };
+arr = .{ arr[1], arr[0] };
+r = .{ .lo = r.hi, .hi = r.hi + (r.hi - r.lo) };
+```
+
+```
+struct swap: a=2 b=2,expected a=2 b=1
+array swap: 2 2,expected 2 1
+window shift: lo=20 hi=20,expected lo=20 hi=30
+```
+
+rust on the same code prints the expected values
+the literal writes field by field straight into `p` (result location),so the second field reads the already overwritten first one,no warning and no safety check
+[#12064](https://github.com/ziglang/zig/issues/12064) "Design flaw: Swapping struct fields yields unexpected value",open since 2022,the same thing with tagged unions was a miscompile that panicked or silently reinterpreted the payload ([codeberg #31838](https://codeberg.org/ziglang/zig/issues/31838),fixed in 2026)
+
+## 25. functions nobody calls are not checked
+
+`repro/lazy/unused.zig`:
+
+```zig
+fn closeAll(conns: []i32) void {
+    for (conns) |c| std.posix.close(c);
+    const total: u32 = "not a number";
+    std.debug.print("closed {d}\n", .{total + conns.len});
+}
+
+pub fn parse(s: []const u8) u32 {
+    return std.fmt.parseInt(u32, s, 10);
+}
+```
+
+builds and runs in Debug and ReleaseSafe,`zig build-lib` and `zig test` pass too,even the `pub` one with a missing `try`,rust on the same code:
+
+```
+error[E0308]: mismatched types
+error[E0308]: mismatched types
+error[E0277]: cannot add `usize` to `u32`
+error[E0308]: mismatched types
+```
+
+so a library can carry broken code for versions until somebody calls that function,this is also why point 1 hurts so much,after an api break you only find the broken places one call at a time
+[#2529](https://github.com/ziglang/zig/issues/2529) "remove lazy analysis" was closed in favor of [#3028](https://github.com/ziglang/zig/issues/3028) "multibuilds",open since 2019,the workaround is `std.testing.refAllDecls` in tests,also [ziggit thread](https://ziggit.dev/t/lazy-compilation-causing-no-compile-errors-within-unused-functions-is-a-headache/11821)
+
+## 26. no ASan for zig code,no Send/Sync
+
+`zig build-exe -fsanitize-address` -> `error: unrecognized parameter`,the only sanitizers are `-fsanitize-c` (C code) and `-fsanitize-thread`,for memory bugs in zig code there's only DebugAllocator,which loses double free and use after free once there are live neighbors (see 4,6 below) and doesn't see the stack cases from 23 at all
+
+`repro/race/race.zig`,4 threads increment a field of a shared struct:
+
+```
+Debug:       requests = 1720256,expected 4000000
+ReleaseSafe: requests = 1495952,expected 4000000
+```
+
+compiles without a word,TSan does catch it at runtime (`-fsanitize-thread -lc`),rust rejects it at compile time:
+
+```
+error[E0499]: cannot borrow `stats` as mutable more than once at a time
+```
 
 ## from existing issues
 
