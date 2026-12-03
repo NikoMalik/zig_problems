@@ -1,7 +1,7 @@
 # why i moved from zig to rust
 
 all numbers are from this machine,x86-64,zig 0.17.1 and 0.15.2,rustc 1.91.1
-libc table is from [benchlibc](../benchlibc),median of 3 runs,ns per call
+libc table is from [benchlibc](https://github.com/NikoMalik/benchlibc),median of 3 runs,ns per call
 code to reproduce is in `repro/`
 
 the numbered list of problems is in [problems.md](problems.md),sections here use the same numbers
@@ -218,7 +218,7 @@ s_time.zig      'time' has no member named 'nanoTimestamp'
 ```
 
 that's stdout,files,args,env,time,mutex,allocator,network,so any program bigger than hello world
-and the other way: `zig_bench.zig` from benchlibc is written for 0.17.1 and fails on 0.15.2 already at `main`: `'process' has no member named 'Init'`
+and the other way: `zig_bench.zig` from [benchlibc](https://github.com/NikoMalik/benchlibc) is written for 0.17.1 and fails on 0.15.2 already at `main`: `'process' has no member named 'Init'`
 every dependency has to move to the same zig version at the same time or the project doesn't build,in rust editions and crates from different years build together
 
 ## 11. binary size regressions
@@ -232,6 +232,7 @@ every dependency has to move to the same zig version at the same time or the pro
 | ReleaseSafe | 27 608 | 299 096 | 10.8x |
 
 hello world grew 10-15x in two minor versions,ReleaseSmall too
+known open issue with the regression label: [codeberg #31421](https://codeberg.org/ziglang/zig/issues/31421),empty `main` 4.9K -> 101K from 0.15.2 to 0.16,"Still a thing in 0.17",same thing happened before in [#20711](https://github.com/ziglang/zig/issues/20711) (4.6K -> 13K by 0.13.0),perf regression [#17768](https://github.com/ziglang/zig/issues/17768) stayed open 2.5 years,see "proof from existing issues" below
 
 ## 17. noalias
 
@@ -287,7 +288,7 @@ what this shows:
 - in rust you can keep bounds checks and still choose per place: iterators,`chunks_exact`,`get_unchecked` in an `unsafe` block,in zig it's one switch for the whole build or `@setRuntimeSafety(false)` per scope
 
 allocations are the worst part: `std.mem.Allocator.alloc` does `@memset(byte_ptr[0..byte_count], undefined)` and `free` does `@memset(bytes, undefined)`,in safe modes that writes `0xaa` over the whole block twice,and for big blocks glibc gives fresh mmap pages,so every page gets faulted in just to be filled with garbage,the cost grows with the size
-in the benchlibc table it's the same with `smp_allocator`: malloc_1048576 1397 ns Fast vs 352998 ns Safe
+in the [benchlibc](https://github.com/NikoMalik/benchlibc) table it's the same with `smp_allocator`: malloc_1048576 1397 ns Fast vs 352998 ns Safe
 any code that allocates buffers (network,parsing,io) pays this in ReleaseSafe,so people build ReleaseFast and lose all checks
 
 note: parse_u64,itoa and alloc_64 are left out of the table,they take 10-35 ns and the difference there is the bench loop itself
@@ -343,9 +344,52 @@ build time,clean local cache,global cache warm:
 | file | Debug self-hosted | Debug `-fllvm` | ReleaseSafe |
 |---|---:|---:|---:|
 | repro/debug_backend/ops2.zig | 0.37 s | 2.87 s | 17.2 s |
-| benchlibc/zig_bench.zig | 0.44 s | 3.30 s | 19.3 s |
+| [benchlibc](https://github.com/NikoMalik/benchlibc) zig_bench.zig | 0.44 s | 3.30 s | 19.3 s |
 
 so the moment you need llvm in debug,builds get 7-8x slower
+
+### compile time vs rust,same code,same llvm
+
+`repro/safe_bench/`,the same ~200 lines in `bench.zig` and `src/main.rs`,clean project cache,zig global cache (compiler_rt,libc) warm,rust std is prebuilt anyway,median of 3,seconds:
+
+| mode | zig | rust | zig / rust |
+|---|---:|---:|---:|
+| debug through llvm (`-O Debug -fllvm` vs `cargo build`) | 3.12 | 0.17 | 18x |
+| release (`-O ReleaseSafe` vs `cargo build --release`) | 15.21 | 0.26 | 58x |
+| `-O ReleaseFast` | 14.56 | | |
+| zig debug,self-hosted backend | 0.37 | | |
+
+rebuild after changing one constant:
+
+| mode | zig | rust | zig / rust |
+|---|---:|---:|---:|
+| debug through llvm | 3.08 | 0.09 | 33x |
+| release | 15.31 | 0.23 | 67x |
+| zig debug,self-hosted | 0.37 | | |
+
+zig rebuilds the whole program every time,there is no per-crate split like cargo and without `-fincremental --watch` nothing is reused,so a one line change costs the same as a clean build
+the reason is also that zig compiles the parts of std you use together with your code every time,rust std comes precompiled,but that's the cost you pay on every build either way
+
+### code that uses llvm doesn't build in default debug
+
+zig has no simd intrinsics (point 8),so for `pshufb` you call the llvm intrinsic yourself,`repro/llvm_intrinsic/pshufb.zig`:
+
+```zig
+extern fn @"llvm.x86.ssse3.pshuf.b.128"(a: V, b: V) V;
+```
+
+```
+== -O Debug
+error: undefined symbol: llvm.x86.ssse3.pshuf.b.128
+    note: referenced by pshufb.o:pshufb.main
+== -O Debug -fllvm
+{ 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10 }
+== -O ReleaseSafe
+{ 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10 }
+```
+
+so any project with such code has to build debug with `-fllvm`,3 s instead of 0.37 s on 200 lines,18x slower than rust debug
+and the code without llvm calls that does build on the fast backend can hit the miscompiles below,so a bug either shows up only in debug or gets lost and only shows on the llvm build
 
 debug info from the self-hosted backend is broken,`llvm-dwarfdump --verify` on the debug build of `slice.zig`:
 
@@ -461,6 +505,75 @@ movdqu  %xmm0, (%rdx)
 
 maddubs in zig baseline is 24 instructions of unpack/shift/pack,rust gets `pmaddubsw` via `#[target_feature(enable = "ssse3")]` on that one function only,the rest of the binary stays baseline
 to be fair: sad came out fine,llvm recognized `@max - @min` and emitted `psadbw` itself,but you only find out by reading asm every time
+
+## from existing issues
+
+reports by other people that back the points,grouped by number,every link was opened and checked,status as of 2026-12-03
+
+### 1. api breaks
+
+- 0.15 "writergate": all old `std.io` readers and writers deprecated,`std.ArrayList` switched to unmanaged,`std.fifo` deleted ([devclass](https://www.devclass.com/development/2025/07/07/zig-lead-makes-extremely-breaking-change-to-stdio-ahead-of-async-and-awaits-return/1628802),[ziggit: writergate migration experience](https://ziggit.dev/t/writergate-migration-experience/12095))
+- 0.16 "I/O as an interface": every io function now needs an `Io` instance,`std.fs` moved to `std.Io.Dir`/`std.Io.File`,`main` gets `process.Init` ([0.16.0 release notes](https://ziglang.org/download/0.16.0/release-notes.html))
+- that's two full rewrites of io in two minor versions,on top of what `repro/api_break/` shows
+
+### 7,8. simd and runtime dispatch
+
+- [#1018 Proposal: Function multi-versioning](https://github.com/ziglang/zig/issues/1018),open since May 2018,accepted but not done after 8 years,this is exactly "compile a function for avx2 and pick it at runtime",what rust has with `#[target_feature]`
+- [codeberg #37600 Meta-Proposal: My vision for and problems with SIMD in Zig](https://codeberg.org/ziglang/zig/issues/37600),open,Nov 2026,lists missing intrinsics,no runtime shuffle (`vpshufb`,`tbl`),llvm not folding chained shuffles,missing masked/gather/scatter builtins and multi-target compilation,the same things as in my simd section
+
+### 9. zig cc overrides symbols
+
+- [#19089 static zig libraries are exporting getauxval which is overriding libc symbol](https://github.com/ziglang/zig/issues/19089),0.12.0-dev,zig's own `getauxval` replaced libc's,returned 0 and startup panicked,closed Jul 2024
+- [roc#12876 Update Zig to 0.17.1](https://github.com/roc-lang/roc/pull/12876),Nov 2026: in 0.17.1 `strcmp`,`memcpy`,`memset`,`strlen` moved out of `libc.a` into `libzigc.a`/`libcompiler_rt.a`,a rebuilt `libc.a` alone fails with `undefined symbol: strcmp`
+
+### 11. regressions in size and speed
+
+- [codeberg #31421 unused std.Io functions are not optimized out leading to executable bloat](https://codeberg.org/ziglang/zig/issues/31421),open,labels regression + optimization: empty `main` ReleaseSmall stripped 4.9K on 0.15.2 -> 101K on 0.16.0-dev (21x),Windows hello world 11.7 kB -> 365 kB,a comment from Oct 2026 says "Still a thing in 0.17",matches my 14.7K -> 221K
+- [#20711 HelloWorld binary size increased a lot in recent Zig versions](https://github.com/ziglang/zig/issues/20711),2024,ReleaseSmall hello world 4.6K (0.9.1) -> 13K (0.13.0),closed in 0.14,then it came back in 0.16
+- [#17768 20%+ regression in ReleaseFast performance since 0.11.0](https://github.com/ziglang/zig/issues/17768),opened Oct 2023,closed Jun 2026,a perf regression that stayed open for 2.5 years
+
+### 12. replaced libc is slower and buggy
+
+- [dionysus#196 Release builds link libc for size: memcpy and memset are 12-32x slower than glibc](https://github.com/heavycircle/dionysus/issues/196),0.17.1,Nov 2026: 4 KiB memcpy 1865 ns with `zig cc -static -Oz` vs 61 ns gcc+glibc,4 KiB strlen 1076-1207 ns at any -O vs 39 ns gcc,strlen/strcmp/memchr/strstr 7-25x slower than glibc on 1 KiB,same picture as my table
+- [special-circumstances#1598 Zig 0.16 libc strnlen/memchr/memccpy read past the buffer and segfault at a page boundary](https://github.com/ctoforaday/special-circumstances/issues/1598),Oct 2026: zig's libc `memchr` read 16 bytes past the buffer and crashed `sscanf` 1 time in 40,upstream ziglang/zig#36844,0.17.0 "fixed" it by making strnlen and memchr byte at a time,which is why they are so slow now,`memccpy` still vectorized
+- [roc#12876](https://github.com/roc-lang/roc/pull/12876),0.17.1: llvm turned compiler-rt's `memcpyFast` copy loop back into a call to `memcpy`,so memcpy called itself,depth len/16,a 3 MB copy overflowed an 8 MB stack,fixed on their side with `.no_builtin = true`
+
+### 13. broken releases
+
+- 0.15.0 was retracted,the 0.15.1 announcement says only "(0.15.0 was retracted)" with no reason ([ziggit](https://ziggit.dev/t/zig-0-15-1-released/11583))
+- the libc overread above shipped in the 0.16.0 release,the memcpy recursion in 0.17.1
+
+### 16. errors without context
+
+- [#2647 Allow returning a value with an error](https://github.com/ziglang/zig/issues/2647),2019-2024,closed as not planned: "Error codes are for control flow.",so an error can't say where or why,you need a separate diagnostics out-param everywhere
+
+### 18. self-hosted backend miscompiles and debug issues
+
+| issue | version | what goes wrong | status |
+|---|---|---|---|
+| [cocuyo#62](https://github.com/c4milo/cocuyo/issues/62) | 0.16.0,0.17.x | `==` on two `?E` wrong,reproduced here on 0.17.1 (`repro/debug_backend/opt_error_eq.zig`) | open,no zig issue |
+| [codeberg #36772](https://codeberg.org/ziglang/zig/issues/36772) | 0.17.0-dev | packed struct reads garbage bits,`switch on corrupt value` | open |
+| [codeberg #36819](https://codeberg.org/ziglang/zig/issues/36819) | 0.17.0-dev,0.16 | segfault from nested loops + payload capture + C call | closed Sep 2026 |
+| [ziggit: chasing #31133](https://ziggit.dev/t/chasing-a-miscompilation-31133/14934) | 0.16.0 | nested loops print 145 instead of 1045 | forum thread |
+| [#25174](https://github.com/ziglang/zig/issues/25174) | 0.16.0-dev | `@min` on `@Vector(16, u16)` wrong lane | closed Sep 2025 |
+| [#22790](https://github.com/ziglang/zig/issues/22790) | regression from 0.13.0 | river compositor miscompiled,no keyboard input | closed Mar 2025 |
+| [#25111](https://github.com/ziglang/zig/issues/25111) | 0.15.1 | debug code ~200x slower than `-fllvm` debug (17.8 s vs 0.09 s),array indexing copied the whole array | closed Sep 2025 |
+| [#22949](https://github.com/ziglang/zig/issues/22949) | 0.14.0-dev | invalid debug info,bogus end-of-siblings markers,seen here on 0.17.1 | open since Feb 2025 |
+
+### 4,6. memory safety
+
+- [How (memory) safe is zig?](https://www.scattered-thoughts.net/writing/how-safe-is-zig/) (2021,updated 2022): use after free,use after realloc / iterator invalidation and invalidated interior pointers into a union are not caught,"It is still trivial to violate memory safety in zig"
+- the article says the std debug allocator catches double free and use after free at runtime,i checked `std.heap.DebugAllocator` on 0.17.1 (`repro/debug_allocator/`),it only works when the block is alone in its page:
+
+| case | block alone in its page | 100 live blocks of the same size around (like a real server) |
+|---|---|---|
+| double free | `Segmentation fault` in its own `@memset`,no "double free" message | `error(DebugAllocator): Double free detected` is only logged,the program keeps running,final leak check says `.ok` |
+| free through a stale copy of a struct (`old.deinit(a)`) | `Segmentation fault` | logged,keeps running |
+| write after free | `Segmentation fault` | nothing,the write goes through silently |
+| leak inside a nested struct | reported at `deinit()` at exit | reported at `deinit()` at exit |
+
+same in Debug and ReleaseSafe
+so a double free in a busy program is a log line you may never see,a use after free is not detected at all,and with `c_allocator` or `smp_allocator`,what you actually ship,nothing is checked
 
 ## 2,3,4,6,10,13. from experience
 
