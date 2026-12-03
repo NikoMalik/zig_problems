@@ -46,6 +46,18 @@ thread 'main' panicked at slice.rs:2:23:
 range start index 18446744073709551613 out of range for slice of length 8
 ```
 
+the check depends on how you write the slice,`repro/slice_ub/start_*.zig`,returning only `.len`,no writes:
+
+| code | Debug | ReleaseSafe |
+|---|---|---|
+| `buf[start..]` | panic: start index ... is larger than end index 8 | same |
+| `buf[start .. start + 5]` | panic: integer overflow | same |
+| `buf[start..][0..5]` | no panic,`.len = 5` | panic: index out of bounds: index 2,len 8 |
+
+so the merged form has no `start <= len` check at all,whether it panics depends on the optimizer,with a write loop (the example above) it doesn't panic in either mode,and when it does,the message shows the wrapped `start + 5 = 2`
+i didn't find an issue for this in the zig tracker
+
+
 ## 12. zig cc replaces musl functions with its own,slower and buggy
 
 since 0.15 zig drops parts of musl C code and puts its own libzigc in their place ([commit 1f896c1](https://git.medv.io/zig/commit/1f896c1bf89aa0e3d2a0dce1f4cf6ba6ce5ae9ed.html),[#30872](https://codeberg.org/ziglang/zig/issues/30872)),the goal is to replace all of musl,wasi-libc and mingw ([osnews](https://www.osnews.com/story/144329/zig-replaces-third-party-c-code-with-zigs-own-code/))
@@ -352,7 +364,46 @@ the code is also much bigger,same functions from `repro/simd/simd.zig` in Debug:
 | sad | 1229 bytes | 233 bytes |
 | maddubs | 1448 bytes | 291 bytes |
 
-TODO: add own examples of wrong code in debug from the real project and the zig version where it happened
+the `Bogus end-of-siblings marker` problem is a known open issue since Feb 2025: [#22949 Invalid Debug Info For Self-Hosted Backend on Linux x86_64](https://github.com/ziglang/zig/issues/22949),still there in 0.17.1
+
+### wrong code in the default debug build,0.17.1
+
+`repro/debug_backend/opt_error_eq.zig`,comparing two optional errors:
+
+```zig
+const E = error{ A, B };
+
+fn eq(a: ?E, b: ?E) bool {
+    return a == b;
+}
+```
+
+```
+== Debug (default,self-hosted)
+?E    null==null false A==A false A==B false A==null false
+?any  null==null false A==A false A==null false
+== Debug -fllvm
+?E    null==null true A==A true A==B false A==null false
+?any  null==null true A==A true A==null false
+```
+
+`null == null` is false and `error.A == error.A` is false,in a plain `zig build` debug build on the current release
+any code like `if (last_err == err)` or a test with `expectEqual` on an optional error silently takes the wrong branch in debug and the right one in release
+first reported outside the zig tracker in [cocuyo#62](https://github.com/c4milo/cocuyo/issues/62) for 0.16.0,the author checked 0.17.0 and 0.17.1 and says there was no matching zig issue
+
+### other self-hosted backend miscompiles in the zig tracker
+
+| issue | version | what goes wrong | status |
+|---|---|---|---|
+| [#22790](https://github.com/ziglang/zig/issues/22790) | master,regression from 0.13.0 | river compositor miscompiled,keyboard input doesn't reach clients | closed Mar 2025 |
+| [#25174](https://github.com/ziglang/zig/issues/25174) | 0.16.0-dev | `@min` on `@Vector(16, u16)` gives a wrong lane,passes with `-fllvm` | closed Sep 2025 |
+| [codeberg #36772](https://codeberg.org/ziglang/zig/issues/36772) | 0.17.0-dev | packed struct reads garbage bits,`switch on corrupt value` panic | open |
+| [codeberg #36819](https://codeberg.org/ziglang/zig/issues/36819) | 0.17.0-dev,also 0.16 | segfault from nested loops + payload capture + C call | closed Sep 2026 |
+| [ziggit: chasing #31133](https://ziggit.dev/t/chasing-a-miscompilation-31133/14934) | 0.16.0 | nested loops print 145 instead of 1045,loop variable register overwritten | forum thread |
+
+all of them pass with llvm,so the bug only exists in the debug build,exactly the build you use to find bugs
+
+my own diff tests `repro/debug_backend/ops.zig` and `ops2.zig` (u128/u256/i200 math,int<->float with f16/f80/f128,odd vectors,packed struct,`@select`,`@mulAdd`) gave the same results on both backends,so plain arithmetic is fine now,the bugs are in control flow,optionals and packed types
 
 ## 14. number conversions
 
