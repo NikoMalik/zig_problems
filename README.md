@@ -30,7 +30,7 @@ nix --extra-experimental-features 'nix-command flakes' develop -c ./run.fish
 
 needs only nix and x86_64 linux,fish,zig,rust and the rest come from the flake,`nix develop -i` with a clean environment works too
 
-sections: `libc_diff malloc_oom api_break size noalias simd slice_ub debug_backend llvm_intrinsic safe_bench alloc_vtable thread_spawn debug_allocator dangling aliasing lazy race packed compile_time`
+sections: `libc_diff malloc_oom api_break size noalias simd slice_ub debug_backend llvm_intrinsic safe_bench alloc_vtable thread_spawn debug_allocator dangling aliasing lazy race packed translate_c arena compile_time`
 zig builds that link libc use `-target x86_64-linux-gnu`,so zig takes its own bundled glibc and doesn't depend on the host glibc
 timings depend on the cpu,ratios should stay close,the libc speed table needs [benchlibc](https://github.com/NikoMalik/benchlibc)
 
@@ -359,6 +359,28 @@ call   QWORD PTR [r12+0x18]
 
 - `smp_allocator` itself is ~2.8x slower than glibc malloc on 64 byte blocks in ReleaseFast (26.15 vs 9.37 ns)
 - to be fair on the rust side: plain `Box`/`Vec` go through `Global`/`__rust_alloc`,which is ~2.6 ns slower than calling malloc directly,still 1.6x-16x faster than zig ReleaseSafe
+
+### arenas
+
+`repro/arena/`,1000 allocations per round then reset,20k rounds,ns per allocation,best of 3,zig `ArenaAllocator` and `FixedBufferAllocator` vs rust `bumpalo`:
+
+| | zig ReleaseFast | zig ReleaseSafe | rust release | rust + overflow checks |
+|---|---:|---:|---:|---:|
+| `ArenaAllocator` through `std.mem.Allocator`,64 byte nodes | 25.73 | 29.25 | | |
+| `ArenaAllocator`,slices of 4..16 u32 | 24.66 | 29.44 | | |
+| `FixedBufferAllocator` through vtable,64 byte nodes | 6.53 | 7.94 | | |
+| `FixedBufferAllocator` through vtable,slices | 7.09 | 12.90 | | |
+| `FixedBufferAllocator` inlined,64 byte nodes | 5.40 | 5.50 | | |
+| `FixedBufferAllocator` inlined,slices | 6.02 | 10.46 | | |
+| `bumpalo`,64 byte nodes | | | 4.92 | 5.10 |
+| `bumpalo`,slices | | | 5.53 | 5.70 |
+
+- the vtable itself costs 1-2.5 ns per allocation on a bump allocator (fba through vtable vs inlined),that's 20-45%
+- the big one is `ArenaAllocator` itself: in 0.17.1 it's threadsafe and does `@atomicRmw` (`lock xadd`) plus sometimes `cmpxchg` on every allocation,even when one thread uses it,5x slower than bumpalo
+- it's a regression: the same bench on 0.15.2 ReleaseSafe gives 11.30 and 16.73 ns for the arena rows
+- slices in ReleaseSafe are slower even inlined,`Allocator.alloc` fills the memory with 0xaa first
+- rust drop costs nothing here: whether a type needs drop is known at compile time,`Node` has no `Drop` so no code is generated,and bumpalo never runs destructors for what it allocates,it just resets the pointer
+- `&Bump` is a concrete type,so every call is direct and inlined,with `allocator_api` collections (`Vec::new_in(&bump)`) it's generic and inlined too,an indirect call only appears with `dyn Allocator` which you write yourself
 
 ## 18. debug builds
 
@@ -689,6 +711,26 @@ the default debug backend corrupts the value,[codeberg #36772](https://codeberg.
 older ones of the same kind: [#19981](https://github.com/ziglang/zig/issues/19981) packed struct(u2) printed one value and read another (regression in 0.13),[codeberg #30233](https://codeberg.org/ziglang/zig/issues/30233) a `@Vector(7, u5)` inside a packed struct returned values like 160 (regression in 0.16,fixed)
 
 to be fair: `repro/packed/packed.zig` fuzzes plain field writes,`+%=`,bit pointers,signed fields,`[N]u2`,`@Vector(16, u2)` and `?u2` 200k times against manual bit math,0 fails on all backends,so the simple cases work,the bugs are in combinations (pointers to fields,inline,switch on packed)
+
+## 28. translate-c gives up on bitfields and atomics
+
+`repro/translate_c/structs.h` and `cascade.h` through `zig translate-c -lc`:
+
+| C | zig 0.17.1 |
+|---|---|
+| bitfields `uint16_t fin : 1, syn : 1, ...` | `opaque {}` |
+| mixed bitfields `unsigned a : 3; int b : 5; ...` | `opaque {}` |
+| `_Atomic int refs` | `opaque {}` |
+| libc `struct iphdr`,`struct tcphdr` (glibc on the host,musl inside nix) | `opaque {}` |
+| struct that has a bitfield struct as a field | `opaque {}`,"struct demoted to opaque type - has opaque field" |
+| `struct conn conns[16]` of such a struct | `error: array of opaque type 'cascade.struct_conn' not allowed` |
+| `struct tcp_flags get_flags(int)` | `extern fn get_flags(fd: c_int) struct_tcp_flags`,returns an opaque by value,can't be called |
+| flexible array,anonymous union,packed,alignas | ok |
+| simple function-like macros (`FLAG`,`MAX`,`ARR_LEN`) | ok,`inline fn` with `anytype` |
+
+bitfields are everywhere in system and network headers,one bitfield deep inside makes the whole chain of structs unusable,you have to rewrite the struct by hand as a `packed struct` and hope the layout matches the C compiler
+
+to be fair: rust bindgen doesn't translate function-like macros at all,only constants,zig is better there,bindgen does handle bitfields with generated getters and setters,but i didn't run bindgen here
 
 ## from existing issues
 

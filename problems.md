@@ -29,3 +29,4 @@ the list of what pushed me from zig to rust,numbers in [README.md](README.md) us
 25. functions nobody calls are not type checked at all,a type error in library code stays hidden until someone calls it,`zig test` and `build-lib` pass too
 26. no AddressSanitizer for zig code and no Send/Sync,a data race on a shared struct compiles in every mode,only TSan catches it at runtime,rust rejects it at compile time
 27. packed structs: a pointer to a field of a packed struct reads bytes of other fields in every build mode (regression since 0.16,0.15.2 was right),and in the default debug backend a switch on a packed struct with a u1 enum panics with "switch on corrupt value"
+28. translate-c turns any C struct with a bitfield or `_Atomic` field into an opaque type,and every struct that contains it by value becomes opaque too,libc `struct iphdr` and `struct tcphdr` included,so you can't read their fields,return them by value or keep an array of them

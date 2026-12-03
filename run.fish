@@ -281,6 +281,33 @@ function run_packed
     echo "-- field_bytes 0.15.2 ReleaseSafe:" ($OUT/pk15 2>&1)
 end
 
+function run_translate_c
+    header "translate-c on bitfields and atomics (repro/translate_c)"
+    for h in structs cascade
+        $Z translate-c -lc repro/translate_c/$h.h >$OUT/tc_$h.zig 2>&1; or return 1
+        grep -E 'pub const struct_(tcp_flags|packet|with_union|wire_hdr|aligned_buf|bitfield_mix|atomic_counter|conn|server|iphdr|tcphdr) =|demoted' $OUT/tc_$h.zig
+    end
+    cp $OUT/tc_cascade.zig $OUT/cascade.zig
+    printf 'const c = @import("cascade.zig");\npub fn main() void {\n    var s: c.struct_server = undefined;\n    s.count = 0;\n}\n' >$OUT/tc_use.zig
+    echo "-- using struct_server:" ($Z build-exe -lc $OUT/tc_use.zig -femit-bin=$OUT/tc_use 2>&1 | grep -m1 'error:')
+end
+
+function run_arena
+    header "arena allocators,ns per allocation (repro/arena)"
+    pushd repro/arena
+    for o in ReleaseFast ReleaseSafe
+        $Z build-exe -O $o -target x86_64-linux-gnu -mcpu=baseline -lc bench.zig -femit-bin=$OUT/ar_zig_$o; or begin; popd; return 1; end
+    end
+    $Z15 build-exe -O ReleaseSafe -target x86_64-linux-gnu -mcpu=baseline -lc bench.zig -femit-bin=$OUT/ar_zig15_ReleaseSafe; or begin; popd; return 1; end
+    cargo build -q --release; or begin; popd; return 1; end
+    cp $CARGO_TARGET_DIR/release/arena $OUT/ar_rust
+    popd
+    for b in ar_zig_ReleaseFast ar_zig_ReleaseSafe ar_zig15_ReleaseSafe ar_rust
+        echo "-- $b"
+        $OUT/$b 2>&1
+    end
+end
+
 function run_compile_time
     header "clean build time,same code,median of 3,seconds (repro/safe_bench)"
     pushd repro/safe_bench
@@ -312,7 +339,7 @@ function run_compile_time
     popd
 end
 
-set -l all libc_diff malloc_oom api_break size noalias simd slice_ub debug_backend llvm_intrinsic safe_bench alloc_vtable thread_spawn debug_allocator dangling aliasing lazy race packed compile_time
+set -l all libc_diff malloc_oom api_break size noalias simd slice_ub debug_backend llvm_intrinsic safe_bench alloc_vtable thread_spawn debug_allocator dangling aliasing lazy race packed translate_c arena compile_time
 set -l todo $argv
 test (count $todo) -eq 0; and set todo $all
 for t in $todo
