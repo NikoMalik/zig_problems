@@ -28,3 +28,4 @@ the list of what pushed me from zig to rust,numbers in [README.md](README.md) us
 24. `x = .{ .a = x.b, .b = x.a }` gives wrong values in every build mode,the literal writes straight into `x` while it's still being read,open since 2022 as a "design flaw"
 25. functions nobody calls are not type checked at all,a type error in library code stays hidden until someone calls it,`zig test` and `build-lib` pass too
 26. no AddressSanitizer for zig code and no Send/Sync,a data race on a shared struct compiles in every mode,only TSan catches it at runtime,rust rejects it at compile time
+27. packed structs: a pointer to a field of a packed struct reads bytes of other fields in every build mode (regression since 0.16,0.15.2 was right),and in the default debug backend a switch on a packed struct with a u1 enum panics with "switch on corrupt value"

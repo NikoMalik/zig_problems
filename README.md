@@ -30,7 +30,7 @@ nix --extra-experimental-features 'nix-command flakes' develop -c ./run.fish
 
 needs only nix and x86_64 linux,fish,zig,rust and the rest come from the flake,`nix develop -i` with a clean environment works too
 
-sections: `libc_diff malloc_oom api_break size noalias simd slice_ub debug_backend llvm_intrinsic safe_bench alloc_vtable thread_spawn debug_allocator dangling aliasing lazy race compile_time`
+sections: `libc_diff malloc_oom api_break size noalias simd slice_ub debug_backend llvm_intrinsic safe_bench alloc_vtable thread_spawn debug_allocator dangling aliasing lazy race packed compile_time`
 zig builds that link libc use `-target x86_64-linux-gnu`,so zig takes its own bundled glibc and doesn't depend on the host glibc
 timings depend on the cpu,ratios should stay close,the libc speed table needs [benchlibc](https://github.com/NikoMalik/benchlibc)
 
@@ -657,6 +657,38 @@ compiles without a word,TSan does catch it at runtime (`-fsanitize-thread -lc`),
 ```
 error[E0499]: cannot borrow `stats` as mutable more than once at a time
 ```
+
+## 27. packed struct bugs
+
+`repro/packed/field_bytes.zig`,a pointer to a byte aligned field of a packed struct:
+
+```zig
+const Msg = packed struct { f0: u8, f1: u16, f2: u16, f3: u8 };
+const m: Msg = .{ .f0 = 0x30, .f1 = 0, .f2 = 0, .f3 = 0 };
+std.mem.asBytes(&m.f1)
+```
+
+```
+0.15.2 ReleaseSafe:       f0=30 f1=0000 f2=0000 f3=00
+0.17.1 Debug:             f0=30 f1=3000 f2=3000 f3=30
+0.17.1 Debug -fllvm:      f0=30 f1=3000 f2=3000 f3=30
+0.17.1 ReleaseSafe:       f0=30 f1=3000 f2=3000 f3=30
+```
+
+f1,f2,f3 are zero,but reading them through a pointer gives the byte of f0,in every mode and on both backends,0.15.2 was correct,so it's a regression,[codeberg #35298](https://codeberg.org/ziglang/zig/issues/35298) open since 0.16.0
+
+`repro/packed/enum_switch.zig`,a packed struct with a `u1` enum inside,built by an `inline fn` and switched on:
+
+```
+Debug:        panic: switch on corrupt value
+Debug -fllvm: red
+ReleaseSafe:  red
+```
+
+the default debug backend corrupts the value,[codeberg #36772](https://codeberg.org/ziglang/zig/issues/36772) open,labeled miscompilation
+older ones of the same kind: [#19981](https://github.com/ziglang/zig/issues/19981) packed struct(u2) printed one value and read another (regression in 0.13),[codeberg #30233](https://codeberg.org/ziglang/zig/issues/30233) a `@Vector(7, u5)` inside a packed struct returned values like 160 (regression in 0.16,fixed)
+
+to be fair: `repro/packed/packed.zig` fuzzes plain field writes,`+%=`,bit pointers,signed fields,`[N]u2`,`@Vector(16, u2)` and `?u2` 200k times against manual bit math,0 fails on all backends,so the simple cases work,the bugs are in combinations (pointers to fields,inline,switch on packed)
 
 ## from existing issues
 

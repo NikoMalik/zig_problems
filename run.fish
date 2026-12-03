@@ -268,6 +268,19 @@ function run_race
     echo "-- zig tsan:" ($OUT/race_tsan 2>&1 | grep -m1 SUMMARY)
 end
 
+function run_packed
+    header "packed struct bugs (repro/packed)"
+    for f in field_bytes enum_switch packed
+        for m in "-O Debug" "-O Debug -fllvm" "-O ReleaseSafe"
+            rm -f $OUT/pk
+            $Z build-exe (string split -- ' ' $m) repro/packed/$f.zig -femit-bin=$OUT/pk; or return 1
+            echo "-- $f $m:" ($OUT/pk 2>&1 | head -1)
+        end
+    end
+    $Z15 build-exe -O ReleaseSafe repro/packed/field_bytes.zig -femit-bin=$OUT/pk15; or return 1
+    echo "-- field_bytes 0.15.2 ReleaseSafe:" ($OUT/pk15 2>&1)
+end
+
 function run_compile_time
     header "clean build time,same code,median of 3,seconds (repro/safe_bench)"
     pushd repro/safe_bench
@@ -299,7 +312,7 @@ function run_compile_time
     popd
 end
 
-set -l all libc_diff malloc_oom api_break size noalias simd slice_ub debug_backend llvm_intrinsic safe_bench alloc_vtable thread_spawn debug_allocator dangling aliasing lazy race compile_time
+set -l all libc_diff malloc_oom api_break size noalias simd slice_ub debug_backend llvm_intrinsic safe_bench alloc_vtable thread_spawn debug_allocator dangling aliasing lazy race packed compile_time
 set -l todo $argv
 test (count $todo) -eq 0; and set todo $all
 for t in $todo
