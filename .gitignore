@@ -12,3 +12,5 @@ repro/malloc_oom/zigmusl
 repro/debug_allocator/da_*
 repro/debug_allocator/da2_*
 repro/debug_allocator/rs_*
+.cache/
+result

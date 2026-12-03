@@ -7,6 +7,33 @@ code to reproduce is in `repro/`
 the numbered list of problems is in [problems.md](problems.md),sections here use the same numbers
 points with a measurement or code go first,then the ones from experience,those need their own links to commits and issues
 
+## how to run
+
+everything is pinned in `flake.nix`: zig 0.17.1 and 0.15.2 from ziglang.org tarballs,rust 1.91.1 from rust-overlay,gcc,static musl gcc,llvm tools,the exact nixpkgs commit is in `flake.lock`,caches go to `.cache/` inside the repo,so nothing from your own zig or rust install is used
+
+```fish
+nix develop -c ./run.fish
+nix develop -c ./run.fish slice_ub debug_backend
+```
+
+flakes have to be enabled,add this to `~/.config/nix/nix.conf` (or `/etc/nix/nix.conf`,on NixOS `nix.settings.experimental-features = [ "nix-command" "flakes" ];` in configuration.nix):
+
+```
+experimental-features = nix-command flakes
+```
+
+or without touching the config,for one run:
+
+```fish
+nix --extra-experimental-features 'nix-command flakes' develop -c ./run.fish
+```
+
+needs only nix and x86_64 linux,fish,zig,rust and the rest come from the flake,`nix develop -i` with a clean environment works too
+
+sections: `libc_diff malloc_oom api_break size noalias simd slice_ub debug_backend llvm_intrinsic safe_bench alloc_vtable thread_spawn debug_allocator compile_time`
+zig builds that link libc use `-target x86_64-linux-gnu`,so zig takes its own bundled glibc and doesn't depend on the host glibc
+timings depend on the cpu,ratios should stay close,the libc speed table needs [benchlibc](https://github.com/NikoMalik/benchlibc)
+
 ## 19. ReleaseSafe compiles an out of bounds write
 
 `repro/slice_ub/slice.zig`:
@@ -354,21 +381,38 @@ so the moment you need llvm in debug,builds get 7-8x slower
 
 | mode | zig | rust | zig / rust |
 |---|---:|---:|---:|
-| debug through llvm (`-O Debug -fllvm` vs `cargo build`) | 3.12 | 0.17 | 18x |
-| release (`-O ReleaseSafe` vs `cargo build --release`) | 15.21 | 0.26 | 58x |
-| `-O ReleaseFast` | 14.56 | | |
+| debug through llvm,with debug info (`-O Debug -fllvm` vs `cargo build`) | 3.12 | 0.17 | 18x |
+| release,no debug info (`-O ReleaseSafe -fstrip` vs `cargo build --release`) | 4.20 | 0.27 | 16x |
+| release,with debug info (`-O ReleaseSafe` vs `--release` + `debug = true`) | 15.42 | 0.31 | 50x |
 | zig debug,self-hosted backend | 0.37 | | |
 
-rebuild after changing one constant:
+rebuild after changing one constant,debug through llvm,both with debug info:
 
 | mode | zig | rust | zig / rust |
 |---|---:|---:|---:|
 | debug through llvm | 3.08 | 0.09 | 33x |
-| release | 15.31 | 0.23 | 67x |
 | zig debug,self-hosted | 0.37 | | |
 
-zig rebuilds the whole program every time,there is no per-crate split like cargo and without `-fincremental --watch` nothing is reused,so a one line change costs the same as a clean build
-the reason is also that zig compiles the parts of std you use together with your code every time,rust std comes precompiled,but that's the cost you pay on every build either way
+is it fair:
+
+- debug info is matched: zig ReleaseSafe writes debug info by default and rust release doesn't,so release is compared both ways,my first version compared zig with debug info to rust without and showed 58x,the fair numbers are 16x and 50x
+- clean build: both caches wiped,no incremental on either side,the only difference is that rust std is precompiled and zig compiles the parts of std you use with your code,but zig pays that on every build
+- `codegen-units` doesn't matter on a crate this small: rust release is 0.27 s with 1 and 0.28 s with 16
+- rebuild: rust debug uses incremental by default,zig with llvm has no incremental at all:
+
+```
+$ zig build-exe -O Debug -fllvm -fincremental ...
+error(compilation): TODO implement saving linker state for lld
+```
+
+  same with ReleaseSafe,the self-hosted backend with `-fincremental` from the command line also rebuilt everything (0.44 s),real incremental there only works under `zig build --watch` and only without llvm,a zig rebuild costs the same as a clean build
+
+why zig is slow with llvm:
+
+- one module,one core: the linker gets one object for all zig code (`bench_zcu.o`) plus `libcompiler_rt.a`,llvm runs on it on one core,`/usr/bin/time` shows 99-101% cpu on a 12 core machine,there is no `codegen-units`,`-j` only limits side jobs like building libc and compiler_rt
+- rust with `codegen-units = 1` is also one module on one core,but per crate: its module for this code is 251 KB of IR with 27 functions,std is a separate precompiled crate,zig's module is 22 MB of IR with 436 functions (3.9 MB and 263 functions with `-fstrip`),because all of the std that gets pulled in is compiled and optimized again every build
+- 152 of those 263 functions are `Io.Threaded`,the whole io runtime gets pulled in for one `std.debug.print`,the same thing as the binary size issue [codeberg #31421](https://codeberg.org/ziglang/zig/issues/31421)
+- ThinLTO: `exe.lto = .thin` in build.zig (or `-flto=thin`) is accepted,but `.thin` and `.full` give a byte-identical binary (same md5) and the same time (18.2 vs 18.3 s,vs 15.4 s without lto),there is only one zig module,so there is nothing for ThinLTO to split
 
 ### code that uses llvm doesn't build in default debug
 
